@@ -41,7 +41,8 @@ if is_flashinfer_available():
         BatchMLAPagedAttentionWrapper,
         BatchPrefillWithRaggedKVCacheWrapper,
     )
-
+# import logging
+# logger = logging.getLogger(__name__)
 
 @dataclass
 class DecodeMetadata:
@@ -69,7 +70,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
     ):
         super().__init__()
-        self.num_update_calls = 0
         # Parse constants
         self.max_context_len = model_runner.model_config.context_len
         self.device = model_runner.device
@@ -208,7 +208,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
     ):
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
-                (max_bs * self.max_context_len,),
+                (max_bs * (self.max_context_len + self.page_size - 1) // self.page_size), #NOQA
                 dtype=torch.int32,
                 device="cuda",
             )
@@ -252,7 +252,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 kv_len_arr=self.cuda_graph_kv_lens[:num_tokens],
                 backend="auto",
             )
-
+  
             seq_lens_sum = seq_lens.sum().item()
             self.indices_updater_decode.update(
                 req_pool_indices,
@@ -326,9 +326,9 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         if forward_mode.is_decode_or_idle():
             assert seq_lens_cpu is not None
             kv_len_arr_cpu = seq_lens_cpu[:bs]
-            self.cuda_graph_kv_indptr_cpu[1 : bs + 1] = torch.cumsum(
-                kv_len_arr_cpu, dim=0
-            )
+            num_pages_per_req = (seq_lens_cpu + self.page_size - 1) // self.page_size
+            self.cuda_graph_kv_indptr_cpu = torch.zeros((bs + 1,), dtype=torch.int32)
+            self.cuda_graph_kv_indptr_cpu[1:] = torch.cumsum(num_pages_per_req, dim=0) 
             self.fast_decode_kwargs.update(
                 {
                     "qo_indptr_cpu": self.cuda_graph_qo_indptr_cpu[: bs + 1],
@@ -580,7 +580,6 @@ class FlashInferMLAIndicesUpdaterDecode:
                 self.req_to_token.shape[1],
                 self.page_size,
             )
-            
         else:
             kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
 
@@ -601,10 +600,10 @@ class FlashInferMLAIndicesUpdaterDecode:
            )
         else:
             wrapper.plan(
-                qo_indptr=fast_decode_kwargs["qo_indptr_cpu"],
-                kv_indptr=fast_decode_kwargs["kv_indptr_cpu"],
+                qo_indptr_cpu=fast_decode_kwargs["qo_indptr_cpu"],
+                kv_indptr_cpu=fast_decode_kwargs["kv_indptr_cpu"],
                 kv_indices=kv_indices,
-                kv_len_arr=fast_decode_kwargs["kv_len_arr_cpu"],
+                kv_len_arr_cpu=fast_decode_kwargs["kv_len_arr_cpu"],
                 num_heads=self.num_local_heads,
                 head_dim_ckv=self.kv_lora_rank,
                 head_dim_kpe=self.qk_rope_head_dim,
@@ -714,6 +713,9 @@ class FlashInferMLAIndicesUpdaterPrefill:
             assert isinstance(spec_info, EagleDraftInput) or isinstance(
                 spec_info, EagleVerifyInput
             )
+            if self.page_size != 1:
+                # logger.warning(f"page size is not 1, for MTP, this is not supported. Setting page size to 1")
+                self.page_size = 1
             # TODO: Support topk > 1 with custom mask
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
@@ -932,7 +934,7 @@ def fast_mla_decode_plan(
     self._causal = causal
     self._page_size = page_size
     self._sm_scale = sm_scale
-
+    
     try:
         # Standard version with just the required arguments (no use_profiler)
         self._cached_module.plan.default(
