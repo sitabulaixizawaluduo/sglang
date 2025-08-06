@@ -475,7 +475,11 @@ class DeepseekV2MoE(nn.Module):
             if should_use_flashinfer_trtllm_moe():
                 kwargs["topk_output"] = (self.topk, router_logits)
             else:
-                kwargs["topk_output"] = self.topk(hidden_states, router_logits)
+                kwargs["topk_output"] = self.topk(
+                    hidden_states,
+                    router_logits,
+                    apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk(),
+                )
 
             final_hidden_states = self.experts(**kwargs)
             if not _is_cuda:
@@ -508,7 +512,11 @@ class DeepseekV2MoE(nn.Module):
         if should_use_flashinfer_trtllm_moe():
             kwargs["topk_output"] = (self.topk, router_logits)
         else:
-            kwargs["topk_output"] = self.topk(hidden_states, router_logits)
+            kwargs["topk_output"] = self.topk(
+                hidden_states,
+                router_logits,
+                apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk(),
+            )
 
         final_hidden_states = self.experts(**kwargs)
         if not _is_cuda and not _use_aiter:
